@@ -1,0 +1,6 @@
+{
+  "name": "Ceylon Horizon",
+  "description": "Bespoke luxury travel experiences across Sri Lanka's ancient citadels, misty highlands, wildlife sanctuaries, and sapphire coastline.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

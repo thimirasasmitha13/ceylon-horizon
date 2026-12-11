@@ -1,0 +1,583 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Global safety net: deny all access by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Core Primitives & Identity Helpers
+    // -------------------------------------------------------------------------
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 2 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedEmail() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isBootstrappedOwner() {
+      return isVerifiedEmail()
+        && ('email' in request.auth.token)
+        && request.auth.token.email.lower() == 'thimirasasmitha13@gmail.com';
+    }
+
+    function isAdmin() {
+      return isVerifiedEmail() && (
+        isBootstrappedOwner() ||
+        (
+          exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
+          get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.status == 'active'
+        )
+      );
+    }
+
+    function isSuperAdmin() {
+      return isVerifiedEmail() && (
+        isBootstrappedOwner() ||
+        (
+          exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
+          get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.status == 'active' &&
+          get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.role == 'super_admin'
+        )
+      );
+    }
+
+    function isBoundedString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isBoundedList(val, maxLen) {
+      return val is list && val.size() <= maxLen;
+    }
+
+    function isNonEmptyStringList(val, maxLen) {
+      return val is list && val.size() > 0 && val.size() <= maxLen && val[0] is string;
+    }
+
+    // -------------------------------------------------------------------------
+    // Entity Validation Blueprints (Anti-Update-Gap)
+    // -------------------------------------------------------------------------
+    function isValidAdminUser(data, adminUid) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'role', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'role', 'status', 'createdAt', 'updatedAt'])
+        && data.uid == adminUid
+        && isValidId(data.uid)
+        && isBoundedString(data.email, 5, 160)
+        && isBoundedString(data.displayName, 2, 100)
+        && data.role in ['super_admin', 'manager']
+        && data.status in ['active', 'revoked']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidFleetVehicle(data, vehicleId) {
+      return data.keys().hasAll([
+        'id', 'name', 'category', 'seats', 'luggage', 'baseFareUsd',
+        'perKmUsd', 'airportMeetGreetUsd', 'description', 'amenities', 'active', 'updatedAt'
+      ])
+        && data.keys().hasOnly([
+        'id', 'name', 'category', 'seats', 'luggage', 'baseFareUsd',
+        'perKmUsd', 'airportMeetGreetUsd', 'description', 'amenities', 'active', 'sortOrder', 'updatedAt'
+      ])
+        && data.id == vehicleId
+        && isBoundedString(data.name, 2, 120)
+        && isBoundedString(data.category, 2, 60)
+        && data.seats is number && data.seats >= 1 && data.seats <= 24
+        && data.luggage is number && data.luggage >= 0 && data.luggage <= 30
+        && data.baseFareUsd is number && data.baseFareUsd >= 0 && data.baseFareUsd <= 5000
+        && data.perKmUsd is number && data.perKmUsd >= 0 && data.perKmUsd <= 100
+        && data.airportMeetGreetUsd is number && data.airportMeetGreetUsd >= 0 && data.airportMeetGreetUsd <= 1000
+        && isBoundedString(data.description, 2, 400)
+        && isBoundedList(data.amenities, 10)
+        && (data.amenities.size() == 0 || data.amenities[0] is string)
+        && data.active is bool
+        && (!('sortOrder' in data) || data.sortOrder is number)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTourPackage(data, packageId) {
+      return data.keys().hasAll([
+        'id', 'name', 'duration', 'route', 'guests', 'pricePerGuest',
+        'summary', 'image', 'imageAlt', 'inclusions', 'destinationIds', 'active', 'updatedAt'
+      ])
+        && data.keys().hasOnly([
+        'id', 'name', 'duration', 'route', 'guests', 'pricePerGuest',
+        'summary', 'image', 'imageAlt', 'inclusions', 'destinationIds', 'active', 'updatedAt'
+      ])
+        && data.id == packageId
+        && isBoundedString(data.name, 2, 140)
+        && isBoundedString(data.duration, 2, 60)
+        && isBoundedString(data.route, 2, 200)
+        && isBoundedString(data.guests, 2, 60)
+        && data.pricePerGuest is number && data.pricePerGuest >= 0 && data.pricePerGuest <= 100000
+        && isBoundedString(data.summary, 2, 500)
+        && isBoundedString(data.image, 1, 500)
+        && isBoundedString(data.imageAlt, 2, 240)
+        && isNonEmptyStringList(data.inclusions, 12)
+        && isNonEmptyStringList(data.destinationIds, 12)
+        && data.active is bool
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCityTour(data, cityTourId) {
+      return data.keys().hasAll([
+        'id', 'city', 'title', 'duration', 'pricePerGuestUsd', 'privateVehicleAddonUsd',
+        'startTimes', 'routeStops', 'description', 'image', 'imageAlt', 'active', 'updatedAt'
+      ])
+        && data.keys().hasOnly([
+        'id', 'city', 'title', 'duration', 'pricePerGuestUsd', 'privateVehicleAddonUsd',
+        'startTimes', 'routeStops', 'description', 'image', 'imageAlt', 'active', 'updatedAt'
+      ])
+        && data.id == cityTourId
+        && isBoundedString(data.city, 2, 80)
+        && isBoundedString(data.title, 2, 140)
+        && isBoundedString(data.duration, 2, 80)
+        && data.pricePerGuestUsd is number && data.pricePerGuestUsd >= 0 && data.pricePerGuestUsd <= 10000
+        && data.privateVehicleAddonUsd is number && data.privateVehicleAddonUsd >= 0 && data.privateVehicleAddonUsd <= 5000
+        && isNonEmptyStringList(data.startTimes, 6)
+        && isNonEmptyStringList(data.routeStops, 10)
+        && isBoundedString(data.description, 2, 500)
+        && isBoundedString(data.image, 1, 500)
+        && isBoundedString(data.imageAlt, 2, 240)
+        && data.active is bool
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidActivity(data, activityId) {
+      return data.keys().hasAll([
+        'id', 'title', 'category', 'region', 'destinationId', 'duration',
+        'pricePerGuestUsd', 'privateCharterAddonUsd', 'minGuests', 'maxGuests',
+        'timeSlots', 'description', 'highlights', 'image', 'imageAlt', 'active', 'updatedAt'
+      ])
+        && data.keys().hasOnly([
+        'id', 'title', 'category', 'region', 'destinationId', 'duration',
+        'pricePerGuestUsd', 'privateCharterAddonUsd', 'minGuests', 'maxGuests',
+        'timeSlots', 'description', 'highlights', 'image', 'imageAlt', 'active', 'updatedAt'
+      ])
+        && data.id == activityId
+        && isBoundedString(data.title, 2, 140)
+        && data.category in ['Safari', 'Surfing', 'Culture', 'Ocean']
+        && isBoundedString(data.region, 2, 100)
+        && isValidId(data.destinationId)
+        && isBoundedString(data.duration, 2, 80)
+        && data.pricePerGuestUsd is number && data.pricePerGuestUsd >= 0 && data.pricePerGuestUsd <= 25000
+        && data.privateCharterAddonUsd is number && data.privateCharterAddonUsd >= 0 && data.privateCharterAddonUsd <= 25000
+        && data.minGuests is number && data.minGuests >= 1 && data.minGuests <= 20
+        && data.maxGuests is number && data.maxGuests >= data.minGuests && data.maxGuests <= 40
+        && isNonEmptyStringList(data.timeSlots, 6)
+        && isBoundedString(data.description, 2, 500)
+        && isNonEmptyStringList(data.highlights, 10)
+        && isBoundedString(data.image, 1, 500)
+        && isBoundedString(data.imageAlt, 2, 240)
+        && data.active is bool
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDestination(data, destId) {
+      return data.keys().hasAll([
+        'id', 'name', 'region', 'category', 'coordinates', 'elevationOrCoast',
+        'bestSeason', 'tagline', 'description', 'highlights', 'stayStyle',
+        'imageAlt', 'recommendedNights', 'nightlyEstateUsd', 'lat', 'lng', 'active', 'updatedAt'
+      ])
+        && data.keys().hasOnly([
+        'id', 'name', 'region', 'category', 'coordinates', 'elevationOrCoast',
+        'bestSeason', 'tagline', 'description', 'highlights', 'stayStyle',
+        'image', 'imageAlt', 'svgContourType', 'recommendedNights', 'nightlyEstateUsd',
+        'lat', 'lng', 'active', 'updatedAt'
+      ])
+        && data.id == destId
+        && isBoundedString(data.name, 2, 100)
+        && isBoundedString(data.region, 2, 100)
+        && data.category in ['Highlands', 'Coast', 'Heritage', 'Wildlife']
+        && isBoundedString(data.coordinates, 2, 80)
+        && isBoundedString(data.elevationOrCoast, 2, 80)
+        && isBoundedString(data.bestSeason, 2, 80)
+        && isBoundedString(data.tagline, 2, 200)
+        && isBoundedString(data.description, 2, 700)
+        && isNonEmptyStringList(data.highlights, 10)
+        && isBoundedString(data.stayStyle, 2, 140)
+        && (!('image' in data) || isBoundedString(data.image, 0, 500))
+        && isBoundedString(data.imageAlt, 2, 240)
+        && (!('svgContourType' in data) || data.svgContourType in ['highlands', 'ocean', 'none'])
+        && data.recommendedNights is number && data.recommendedNights >= 1 && data.recommendedNights <= 14
+        && data.nightlyEstateUsd is number && data.nightlyEstateUsd >= 50 && data.nightlyEstateUsd <= 20000
+        && data.lat is number && data.lat >= 5 && data.lat <= 11
+        && data.lng is number && data.lng >= 79 && data.lng <= 83
+        && data.active is bool
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMediaAsset(data, assetId) {
+      return data.keys().hasAll([
+        'id', 'title', 'category', 'url', 'storagePath', 'altText',
+        'mimeType', 'sizeBytes', 'uploadedBy', 'createdAt', 'updatedAt'
+      ])
+        && data.keys().hasOnly([
+        'id', 'title', 'category', 'url', 'storagePath', 'altText',
+        'mimeType', 'sizeBytes', 'uploadedBy', 'createdAt', 'updatedAt'
+      ])
+        && data.id == assetId
+        && isBoundedString(data.title, 2, 120)
+        && data.category in ['Hero', 'Destination', 'Tour', 'Activity', 'Fleet', 'Occasion']
+        && isBoundedString(data.url, 5, 800)
+        && isBoundedString(data.storagePath, 0, 300)
+        && isBoundedString(data.altText, 2, 240)
+        && isBoundedString(data.mimeType, 3, 80)
+        && data.sizeBytes is number && data.sizeBytes >= 0 && data.sizeBytes <= 52428800
+        && isBoundedString(data.uploadedBy, 2, 128)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSiteConfig(data, configId) {
+      return configId in ['pricing', 'content']
+        && data.keys().hasAll(['configType', 'updatedAt'])
+        && data.configType == configId
+        && data.updatedAt is timestamp
+        && data.keys().hasOnly([
+          'configType', 'roundTripDiscountRate', 'baseLogisticsPerDayUsd',
+          'additionalGuestPerNightUsd', 'accommodationTiers', 'transportOptions',
+          'heroEyebrow', 'heroTitle', 'heroSubtitle', 'aboutTitle', 'aboutSubtitle',
+          'conciergeEmail', 'conciergePhone', 'conciergeWhatsapp', 'officeAddress',
+          'brandLogoUrl', 'activeOccasionId', 'occasionDisplayMode',
+          'seasonalMode', 'seasonalModeEnabled', 'seasonalAutoSchedule',
+          'seasonalEffectsEnabled', 'seasonalSpotlightEnabled', 'seasonalBannerText',
+          'updatedAt'
+        ])
+        && (!('roundTripDiscountRate' in data) || (data.roundTripDiscountRate is number && data.roundTripDiscountRate >= 0 && data.roundTripDiscountRate <= 0.5))
+        && (!('baseLogisticsPerDayUsd' in data) || (data.baseLogisticsPerDayUsd is number && data.baseLogisticsPerDayUsd >= 0 && data.baseLogisticsPerDayUsd <= 5000))
+        && (!('additionalGuestPerNightUsd' in data) || (data.additionalGuestPerNightUsd is number && data.additionalGuestPerNightUsd >= 0 && data.additionalGuestPerNightUsd <= 5000))
+        && (!('accommodationTiers' in data) || (isBoundedList(data.accommodationTiers, 6) && (data.accommodationTiers.size() == 0 || data.accommodationTiers[0] is map)))
+        && (!('transportOptions' in data) || (isBoundedList(data.transportOptions, 6) && (data.transportOptions.size() == 0 || data.transportOptions[0] is map)))
+        && (!('heroEyebrow' in data) || isBoundedString(data.heroEyebrow, 2, 120))
+        && (!('heroTitle' in data) || isBoundedString(data.heroTitle, 2, 180))
+        && (!('heroSubtitle' in data) || isBoundedString(data.heroSubtitle, 2, 400))
+        && (!('aboutTitle' in data) || isBoundedString(data.aboutTitle, 2, 180))
+        && (!('aboutSubtitle' in data) || isBoundedString(data.aboutSubtitle, 2, 500))
+        && (!('conciergeEmail' in data) || isBoundedString(data.conciergeEmail, 3, 140))
+        && (!('conciergePhone' in data) || isBoundedString(data.conciergePhone, 3, 60))
+        && (!('conciergeWhatsapp' in data) || isBoundedString(data.conciergeWhatsapp, 3, 60))
+        && (!('officeAddress' in data) || isBoundedString(data.officeAddress, 3, 200))
+        && (!('brandLogoUrl' in data) || isBoundedString(data.brandLogoUrl, 0, 800))
+        && (!('activeOccasionId' in data) || isBoundedString(data.activeOccasionId, 1, 100))
+        && (!('occasionDisplayMode' in data) || data.occasionDisplayMode in ['full', 'subtle'])
+        && (!('seasonalMode' in data) || isBoundedString(data.seasonalMode, 1, 100))
+        && (!('seasonalModeEnabled' in data) || data.seasonalModeEnabled is bool)
+        && (!('seasonalAutoSchedule' in data) || data.seasonalAutoSchedule is bool)
+        && (!('seasonalEffectsEnabled' in data) || data.seasonalEffectsEnabled is bool)
+        && (!('seasonalSpotlightEnabled' in data) || data.seasonalSpotlightEnabled is bool)
+        && (!('seasonalBannerText' in data) || isBoundedString(data.seasonalBannerText, 0, 200));
+    }
+
+    function isValidSpecialOccasionTheme(data, themeId) {
+      return data.keys().hasAll([
+        'id', 'name', 'category', 'isCustom', 'published',
+        'hasUnpublishedChanges', 'publishedJson', 'draftJson',
+        'createdAt', 'updatedAt'
+      ])
+        && data.keys().hasOnly([
+        'id', 'name', 'category', 'isCustom', 'published',
+        'hasUnpublishedChanges', 'publishedJson', 'draftJson',
+        'createdAt', 'updatedAt'
+      ])
+        && data.id == themeId
+        && isValidId(data.id)
+        && isBoundedString(data.name, 2, 120)
+        && data.category in [
+          'Original', 'Sri Lankan Festival', 'International Holiday',
+          'Seasonal', 'Custom Occasion'
+        ]
+        && data.isCustom is bool
+        && data.published is bool
+        && data.hasUnpublishedChanges is bool
+        && isBoundedString(data.publishedJson, 2, 24000)
+        && isBoundedString(data.draftJson, 2, 24000)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBooking(data, bookingId) {
+      return data.keys().hasAll([
+        'id', 'referenceCode', 'customerName', 'customerEmail', 'packageId', 'packageName',
+        'travelWindow', 'guests', 'destinations', 'totalUsd', 'currencyCode', 'status',
+        'createdAt', 'updatedAt'
+      ])
+        && data.keys().hasOnly([
+        'id', 'referenceCode', 'customerName', 'customerEmail', 'customerPhone',
+        'packageId', 'packageName', 'travelWindow', 'guests', 'destinations',
+        'transferSummary', 'transferKm', 'transferUsd', 'cityToursSummary',
+        'activitiesSummary', 'totalUsd', 'currencyCode', 'notes', 'status',
+        'customerId', 'createdAt', 'updatedAt'
+      ])
+        && data.id == bookingId
+        && isBoundedString(data.referenceCode, 6, 32)
+        && isBoundedString(data.customerName, 2, 120)
+        && isBoundedString(data.customerEmail, 5, 160)
+        && (!('customerPhone' in data) || isBoundedString(data.customerPhone, 0, 40))
+        && isBoundedString(data.packageId, 2, 80)
+        && isBoundedString(data.packageName, 2, 140)
+        && isBoundedString(data.travelWindow, 2, 120)
+        && data.guests is number && data.guests >= 1 && data.guests <= 30
+        && isBoundedList(data.destinations, 12)
+        && (data.destinations.size() == 0 || data.destinations[0] is string)
+        && (!('transferSummary' in data) || isBoundedString(data.transferSummary, 0, 300))
+        && (!('transferKm' in data) || (data.transferKm is number && data.transferKm >= 0 && data.transferKm <= 5000))
+        && (!('transferUsd' in data) || (data.transferUsd is number && data.transferUsd >= 0 && data.transferUsd <= 50000))
+        && (!('cityToursSummary' in data) || isBoundedString(data.cityToursSummary, 0, 400))
+        && (!('activitiesSummary' in data) || isBoundedString(data.activitiesSummary, 0, 400))
+        && data.totalUsd is number && data.totalUsd >= 0 && data.totalUsd <= 500000
+        && data.currencyCode in ['USD', 'LKR', 'EUR', 'GBP', 'AUD']
+        && (!('notes' in data) || isBoundedString(data.notes, 0, 1000))
+        && data.status in ['pending', 'confirmed', 'in_progress', 'completed', 'cancelled']
+        && (!('customerId' in data) || isBoundedString(data.customerId, 0, 120))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCustomer(data, customerId) {
+      return data.keys().hasAll([
+        'id', 'fullName', 'email', 'preferredCurrency', 'vipTier',
+        'bookingsCount', 'lifetimeValueUsd', 'createdAt', 'updatedAt'
+      ])
+        && data.keys().hasOnly([
+        'id', 'fullName', 'email', 'phone', 'country', 'preferredCurrency',
+        'vipTier', 'bookingsCount', 'lifetimeValueUsd', 'notes', 'createdAt', 'updatedAt'
+      ])
+        && data.id == customerId
+        && isBoundedString(data.fullName, 2, 120)
+        && isBoundedString(data.email, 5, 160)
+        && (!('phone' in data) || isBoundedString(data.phone, 0, 40))
+        && (!('country' in data) || isBoundedString(data.country, 0, 80))
+        && data.preferredCurrency in ['USD', 'LKR', 'EUR', 'GBP', 'AUD']
+        && data.vipTier in ['Standard', 'Priority', 'Sovereign']
+        && data.bookingsCount is number && data.bookingsCount >= 0 && data.bookingsCount <= 1000
+        && data.lifetimeValueUsd is number && data.lifetimeValueUsd >= 0 && data.lifetimeValueUsd <= 5000000
+        && (!('notes' in data) || isBoundedString(data.notes, 0, 600))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAdminSetting(data, settingId) {
+      return data.keys().hasAll([
+        'id', 'defaultCurrency', 'exchangeMarkupPercent',
+        'emailNotificationsEnabled', 'whatsappNotificationsEnabled', 'updatedAt'
+      ])
+        && data.keys().hasOnly([
+        'id', 'defaultCurrency', 'exchangeMarkupPercent', 'emailNotificationsEnabled',
+        'alertRecipientEmail', 'whatsappNotificationsEnabled', 'whatsappBusinessNumber',
+        'autoReplyTemplate', 'updatedAt'
+      ])
+        && data.id == settingId
+        && data.defaultCurrency in ['USD', 'LKR', 'EUR', 'GBP', 'AUD']
+        && data.exchangeMarkupPercent is number && data.exchangeMarkupPercent >= 0 && data.exchangeMarkupPercent <= 25
+        && data.emailNotificationsEnabled is bool
+        && (!('alertRecipientEmail' in data) || isBoundedString(data.alertRecipientEmail, 0, 160))
+        && data.whatsappNotificationsEnabled is bool
+        && (!('whatsappBusinessNumber' in data) || isBoundedString(data.whatsappBusinessNumber, 0, 40))
+        && (!('autoReplyTemplate' in data) || isBoundedString(data.autoReplyTemplate, 0, 500))
+        && data.updatedAt is timestamp;
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection Match Rules
+    // -------------------------------------------------------------------------
+
+    // Boot connection probe (single document read only)
+    match /test/{docId} {
+      allow get: if docId == 'connection';
+      allow list, write: if false;
+    }
+
+    // Private Admin Allowlist
+    match /admins/{adminUid} {
+      allow get: if (isVerifiedEmail() && request.auth.uid == adminUid) || isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(adminUid)
+        && isValidAdminUser(incoming(), adminUid)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          (isBootstrappedOwner() && request.auth.uid == adminUid && incoming().role == 'super_admin' && incoming().status == 'active') ||
+          isSuperAdmin()
+        );
+      allow update: if isValidId(adminUid)
+        && isSuperAdmin()
+        && isValidAdminUser(incoming(), adminUid)
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'role', 'status', 'updatedAt']);
+      allow delete: if isValidId(adminUid) && isSuperAdmin() && request.auth.uid != adminUid;
+    }
+
+    // Storefront Catalog Collections (Published items publicly readable; Admin write)
+    match /fleetVehicles/{vehicleId} {
+      allow get: if isValidId(vehicleId) && (isAdmin() || existing().active == true);
+      allow list: if isAdmin() || resource.data.active == true;
+      allow create: if isValidId(vehicleId) && isAdmin() && isValidFleetVehicle(incoming(), vehicleId) && incoming().updatedAt == request.time;
+      allow update: if isValidId(vehicleId) && isAdmin() && isValidFleetVehicle(incoming(), vehicleId) && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'category', 'seats', 'luggage', 'baseFareUsd', 'perKmUsd',
+          'airportMeetGreetUsd', 'description', 'amenities', 'active', 'sortOrder', 'updatedAt'
+        ]);
+      allow delete: if isValidId(vehicleId) && isAdmin();
+    }
+
+    match /tourPackages/{packageId} {
+      allow get: if isValidId(packageId) && (isAdmin() || existing().active == true);
+      allow list: if isAdmin() || resource.data.active == true;
+      allow create: if isValidId(packageId) && isAdmin() && isValidTourPackage(incoming(), packageId) && incoming().updatedAt == request.time;
+      allow update: if isValidId(packageId) && isAdmin() && isValidTourPackage(incoming(), packageId) && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'duration', 'route', 'guests', 'pricePerGuest', 'summary',
+          'image', 'imageAlt', 'inclusions', 'destinationIds', 'active', 'updatedAt'
+        ]);
+      allow delete: if isValidId(packageId) && isAdmin();
+    }
+
+    match /cityTours/{cityTourId} {
+      allow get: if isValidId(cityTourId) && (isAdmin() || existing().active == true);
+      allow list: if isAdmin() || resource.data.active == true;
+      allow create: if isValidId(cityTourId) && isAdmin() && isValidCityTour(incoming(), cityTourId) && incoming().updatedAt == request.time;
+      allow update: if isValidId(cityTourId) && isAdmin() && isValidCityTour(incoming(), cityTourId) && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'city', 'title', 'duration', 'pricePerGuestUsd', 'privateVehicleAddonUsd',
+          'startTimes', 'routeStops', 'description', 'image', 'imageAlt', 'active', 'updatedAt'
+        ]);
+      allow delete: if isValidId(cityTourId) && isAdmin();
+    }
+
+    match /activities/{activityId} {
+      allow get: if isValidId(activityId) && (isAdmin() || existing().active == true);
+      allow list: if isAdmin() || resource.data.active == true;
+      allow create: if isValidId(activityId) && isAdmin() && isValidActivity(incoming(), activityId) && incoming().updatedAt == request.time;
+      allow update: if isValidId(activityId) && isAdmin() && isValidActivity(incoming(), activityId) && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'title', 'category', 'region', 'destinationId', 'duration',
+          'pricePerGuestUsd', 'privateCharterAddonUsd', 'minGuests', 'maxGuests',
+          'timeSlots', 'description', 'highlights', 'image', 'imageAlt', 'active', 'updatedAt'
+        ]);
+      allow delete: if isValidId(activityId) && isAdmin();
+    }
+
+    match /destinations/{destinationId} {
+      allow get: if isValidId(destinationId) && (isAdmin() || existing().active == true);
+      allow list: if isAdmin() || resource.data.active == true;
+      allow create: if isValidId(destinationId) && isAdmin() && isValidDestination(incoming(), destinationId) && incoming().updatedAt == request.time;
+      allow update: if isValidId(destinationId) && isAdmin() && isValidDestination(incoming(), destinationId) && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'region', 'category', 'coordinates', 'elevationOrCoast', 'bestSeason',
+          'tagline', 'description', 'highlights', 'stayStyle', 'image', 'imageAlt',
+          'svgContourType', 'recommendedNights', 'nightlyEstateUsd', 'lat', 'lng', 'active', 'updatedAt'
+        ]);
+      allow delete: if isValidId(destinationId) && isAdmin();
+    }
+
+    match /siteConfig/{configId} {
+      allow get: if configId in ['pricing', 'content'] || isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(configId) && isAdmin() && isValidSiteConfig(incoming(), configId) && incoming().updatedAt == request.time;
+      allow update: if isValidId(configId) && isAdmin() && isValidSiteConfig(incoming(), configId)
+        && incoming().configType == existing().configType && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    // Special Occasion Studio Themes (Published public read; Admin draft/publish CRUD)
+    match /specialOccasionThemes/{themeId} {
+      allow get: if isValidId(themeId) && (isAdmin() || existing().published == true);
+      allow list: if isAdmin() || resource.data.published == true;
+      allow create: if isValidId(themeId)
+        && isAdmin()
+        && isValidSpecialOccasionTheme(incoming(), themeId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(themeId)
+        && isAdmin()
+        && isValidSpecialOccasionTheme(incoming(), themeId)
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'category', 'published', 'hasUnpublishedChanges',
+          'publishedJson', 'draftJson', 'updatedAt'
+        ]);
+      allow delete: if isValidId(themeId) && isAdmin();
+    }
+
+    // Private Admin Media Library Registry
+    match /mediaAssets/{assetId} {
+      allow get, list: if isAdmin();
+      allow create: if isValidId(assetId) && isAdmin() && isValidMediaAsset(incoming(), assetId)
+        && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isValidId(assetId) && isAdmin() && isValidMediaAsset(incoming(), assetId)
+        && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'title', 'category', 'url', 'storagePath', 'altText', 'updatedAt'
+        ]);
+      allow delete: if isValidId(assetId) && isAdmin();
+    }
+
+    // Bookings: Public create-only (strict pending status + timestamp); Admin-only read/manage
+    match /bookings/{bookingId} {
+      allow get, list: if isAdmin();
+      allow create: if isValidId(bookingId)
+        && isValidBooking(incoming(), bookingId)
+        && incoming().status == 'pending'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(bookingId)
+        && isAdmin()
+        && isValidBooking(incoming(), bookingId)
+        && incoming().createdAt == existing().createdAt
+        && incoming().referenceCode == existing().referenceCode
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'notes', 'customerId', 'totalUsd', 'currencyCode', 'updatedAt'
+        ]);
+      allow delete: if isValidId(bookingId) && isAdmin();
+    }
+
+    // Private Customers CRM (Admin-only)
+    match /customers/{customerId} {
+      allow get, list: if isAdmin();
+      allow create: if isValidId(customerId)
+        && isAdmin()
+        && isValidCustomer(incoming(), customerId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(customerId)
+        && isAdmin()
+        && isValidCustomer(incoming(), customerId)
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'fullName', 'email', 'phone', 'country', 'preferredCurrency',
+          'vipTier', 'bookingsCount', 'lifetimeValueUsd', 'notes', 'updatedAt'
+        ]);
+      allow delete: if isValidId(customerId) && isAdmin();
+    }
+
+    // Private Admin Settings (Currency & Notification Preferences)
+    match /adminSettings/{settingId} {
+      allow get, list: if isAdmin();
+      allow create, update: if isValidId(settingId)
+        && isAdmin()
+        && isValidAdminSetting(incoming(), settingId)
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+  }
+}
